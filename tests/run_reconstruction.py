@@ -23,12 +23,12 @@ result = reconstruct(
     n_restarts=16,          # population of independent random restarts
     N=64,                   # number of half-spaces
     size_factor=4.0,
-    eps=0.6,                 # fixed half-space softness (no annealing)
-    alpha=0.8,                # support-size penalty weight
-    beta=0.1,                 # phase-TV penalty weight
+    eps=0.8,                 # fixed half-space softness (no annealing)
+    alpha=0.0,                # support-size penalty weight
+    beta=0.01,                 # phase-TV penalty weight
     metric="mae",              # or "poisson"
     phase_type="grid",        # "grid" | "phasor" | "displacement"
-    max_steps=300,
+    max_steps=1000,
     tol=1e-6,
     memory_size=10,            # L-BFGS history depth; lower to fit more restarts
 )
