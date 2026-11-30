@@ -15,6 +15,7 @@ from .model import (init_model, init_params_only, make_coords_for, loss_fn,
                     forward, _amplitude_from)
 from .support import make_coords, reseed_planes, tighten, to_unit
 from .support_freeform import init_freeform_support_params, invert_support_to_logit
+from .support_fixed import prepare_fixed_support
 
 
 def init_population(key, n_restarts, grid_shape, N=64, size_factor=4.0,
@@ -157,6 +158,7 @@ def residual_fn(params, static):
         params, static["coords"], static["Iobs"], static["eps"],
         static["phase_static"],
         stop_amplitude_grad=static.get("stop_amplitude_grad", False),
+        support_data=static.get("support_data"),
     )
     Iobs = static["Iobs"].astype(jnp.float32)
     Icalc = compute_Icalc(support, amplitude, phase, Iobs)
@@ -174,10 +176,12 @@ class ReconstructionResult(NamedTuple):
     eps: float
     all_params: Optional[dict] = None
     opt_state: Optional[Any] = None   # (n_restarts, ...) optimizer state, to resume
+    support_data: Optional[dict] = None   # support_type="fixed" arrays, shared
 
     def evaluate(self, Iobs):
         """Recompute (support, amplitude, phase) for the best restart."""
-        return forward(self.best_params, self.coords, Iobs, self.eps, self.model_static)
+        return forward(self.best_params, self.coords, Iobs, self.eps, self.model_static,
+                       support_data=self.support_data)
 
 
 def _freeze(d):
@@ -203,6 +207,7 @@ def _advance_population(params, opt_state, steps, stop, data, hp, cfg):
         "eps": hp["eps"], "alpha": hp["alpha"], "beta": hp["beta"],
         "metric": metric, "phase_static": dict(phase_static),
         "stop_amplitude_grad": stop_amplitude_grad,
+        "support_data": data["support_data"],
     }
     solver = _make_solver(
         hp["lr"], decay_steps, decay_rate, staircase, b1, b2, eps_adam,
@@ -327,6 +332,11 @@ def reconstruct(
 ):
     """Run `n_restarts` independent optimizations in parallel and keep the best.
 
+    support_type="fixed" takes the support from
+    support_kwargs={"mask": ..., "border_width": 0, ...} (see
+    `prepare_fixed_support`). All restarts share it and differ only in phase;
+    N, size_factor and eps have no effect. On resume the stored mask is reused.
+
     The optimization advances `chunk` steps at a time. Interrupt the kernel (or
     press Ctrl-C) and `reconstruct` returns at once, instead of raising, with
     the result as of the last finished chunk, i.e. the last progress line
@@ -361,6 +371,10 @@ def reconstruct(
             phase_type=phase_type, phase_kwargs=phase_kwargs,
             support_type=support_type, support_kwargs=support_kwargs,
         )
+        support_data = (
+            prepare_fixed_support(grid_shape, **(support_kwargs or {}))
+            if support_type == "fixed" else None
+        )
         solver = _make_solver(
             learning_rate, decay_steps, decay_rate, staircase, b1, b2, eps_adam,
             variant, clip_norm,
@@ -372,12 +386,13 @@ def reconstruct(
             raise ValueError("`resume` has no optimizer state; it must come from reconstruct().")
         params, opt_state, steps = resume.all_params, resume.opt_state, resume.all_steps
         coords, model_static = resume.coords, resume.model_static
+        support_data = resume.support_data
 
     cfg = (metric, stop_amplitude_grad, variant, clip_norm, sign_grad, decay_steps,
            decay_rate, staircase, b1, b2, eps_adam, _freeze(model_static))
     hp = {k: float(v) for k, v in
           dict(eps=eps, alpha=alpha, beta=beta, lr=learning_rate, tol=tol).items()}
-    data = {"coords": coords, "Iobs": Iobs}
+    data = {"coords": coords, "Iobs": Iobs, "support_data": support_data}
 
     is_single = model_static.get("support_type", "single") == "single"
     if (tighten_every or reseed_every) and not is_single:
@@ -440,5 +455,5 @@ def reconstruct(
     return ReconstructionResult(
         best_params=best_params, best_loss=values[best_idx], all_losses=values,
         all_steps=steps, coords=coords, model_static=model_static, eps=eps,
-        all_params=params, opt_state=opt_state,
+        all_params=params, opt_state=opt_state, support_data=support_data,
     )

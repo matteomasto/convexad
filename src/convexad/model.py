@@ -10,6 +10,7 @@ import jax.numpy as jnp
 
 from .support import compute_support, init_support_params, make_coords
 from .support_freeform import init_freeform_support_params, compute_freeform_support
+from .support_fixed import init_fixed_support_params, compute_fixed_support
 from .phase import compute_phase, compute_phasor, init_phase_params
 from .losses import total_loss
 
@@ -25,12 +26,17 @@ def init_model(key, grid_shape, N=64, size_factor=4.0, phase_type="grid",
                phase_kwargs=None, support_type="single", support_kwargs=None):
     """Initialize a single instance's trainable parameters.
 
-    support_type : "single" (default) | "freeform"
+    support_type : "single" (default) | "freeform" | "fixed"
         "single": one convex object, `N` half-spaces (params {"v", "d"}).
         "freeform": one free logit per voxel (see support_freeform.py).
             Intended as a stage-2 release from a converged "single" solution.
             `support_kwargs` may contain "init_logit" ((D,H,W) array, typically
             `invert_support_to_logit(S_stage1)`) and "noise_scale" (default 0.0).
+        "fixed": a user-supplied mask (see support_fixed.py). `support_kwargs`:
+            "mask", "resize" (True), "border_width" (0), "border_threshold"
+            (0.5), "band_clip" (None). Only "border_width" matters here; the
+            mask arrays are built by `prepare_fixed_support` and passed to
+            `forward` as `support_data`.
         (The "multi" support was removed.)
 
     Returns
@@ -54,9 +60,14 @@ def init_model(key, grid_shape, N=64, size_factor=4.0, phase_type="grid",
             noise_scale=support_kwargs.get("noise_scale", 0.0),
         )
         support_static = {"support_type": "freeform"}
+    elif support_type == "fixed":
+        support_params = init_fixed_support_params(
+            grid_shape, border_width=support_kwargs.get("border_width", 0),
+        )
+        support_static = {"support_type": "fixed"}
     else:
         raise ValueError(
-            f"Unknown support_type: {support_type!r}, choose 'single' or 'freeform'."
+            f"Unknown support_type: {support_type!r}, choose 'single', 'freeform' or 'fixed'."
         )
 
     phase_params, phase_static = init_phase_params(
@@ -91,13 +102,19 @@ def _amplitude_from(support, Iobs, eps=1e-12, stop_grad=False):
     return amplitude
 
 
-def forward(params, coords, Iobs, eps, model_static, stop_amplitude_grad=False):
+def forward(params, coords, Iobs, eps, model_static, stop_amplitude_grad=False,
+            support_data=None):
     """Single-instance forward pass -> (support, amplitude, phase_or_phasor)."""
     support_type = model_static.get("support_type", "single")
     if support_type == "freeform":
         # `eps` doubles as `T`: boundary softness, anneal it down. `coords` is
         # unused: every voxel owns its own parameter.
         support = compute_freeform_support(params["support"], T=eps)
+    elif support_type == "fixed":
+        # `coords` and `eps` are unused.
+        if support_data is None:
+            raise ValueError("support_type='fixed' needs `support_data`.")
+        support = compute_fixed_support(params["support"], support_data)
     else:
         support = compute_support(params["support"], coords, eps)
 
@@ -125,12 +142,14 @@ def loss_fn(params, static):
         "phase_static": {...},   # from init_model
         optional: "stop_amplitude_grad",
                   "gamma", "delta", "zeta", "S_ref"   (freeform only)
+                  "support_data"                      (fixed only)
     }
     """
     support, amplitude, phase = forward(
         params, static["coords"], static["Iobs"], static["eps"],
         static["phase_static"],
         stop_amplitude_grad=static.get("stop_amplitude_grad", False),
+        support_data=static.get("support_data"),
     )
     return total_loss(
         support, amplitude, phase, static["Iobs"],
