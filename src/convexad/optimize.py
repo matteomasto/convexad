@@ -5,6 +5,8 @@ import time
 from functools import partial
 from typing import Any, NamedTuple, Optional
 
+import numpy as np
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -14,6 +16,7 @@ from .losses import compute_Icalc, _center_pad, total_loss
 from .model import (init_model, init_params_only, make_coords_for, loss_fn,
                     forward, _amplitude_from)
 from .support import make_coords, reseed_planes, tighten, to_unit
+from .borrow import make_borrower, KIND_NAMES
 from .support_freeform import init_freeform_support_params, invert_support_to_logit
 from .support_fixed import prepare_fixed_support
 
@@ -308,6 +311,41 @@ def _reset_support_opt_state(opt_state, mask):
     return jax.tree_util.tree_map_with_path(f, opt_state)
 
 
+def _borrow_round(borrower, carry, coords, Iobs, hp, data, cfg, rollout, max_steps):
+    """Propose plane swaps from the ensemble; keep a restart's swaps only if they pay off.
+
+    Every restart with a proposal is rolled out for `rollout` steps twice: as it is
+    (baseline) and with its borrowed planes (Adam statistics of the replaced slots reset).
+    Per restart the run with the lower final loss is kept, so the baseline branch is real
+    progress and the phase has time to adapt to the new support before the swap is judged.
+    All swaps proposed for one restart are accepted or rejected together.
+
+    Returns (new carry, counts): counts[0, k] / counts[1, k] = proposed / accepted swaps
+    of kind k (borrow.KIND_FILL, KIND_MOVE, KIND_LAND).
+    """
+    p, s, st, v = carry
+    p_mod, mask, kind, _ = borrower(p, coords, Iobs, hp["eps"])
+    proposed = mask.any(axis=1)
+    counts = np.zeros((2, 4), int)
+    if not bool(proposed.any()):
+        return carry, counts
+    s_mod = _reset_support_opt_state(s, mask)
+    stop = jnp.minimum(st + rollout, max_steps)
+    base = _advance_population(p, s, st, stop, data, hp, cfg)
+    mod = _advance_population(p_mod, s_mod, st, stop, data, hp, cfg)
+    take = proposed & (mod[3] < base[3])      # NaN -> keep the baseline
+
+    def pick(a, b):
+        return jnp.where(take.reshape((-1,) + (1,) * (a.ndim - 1)), b, a)
+
+    new = tuple(jax.tree_util.tree_map(pick, base[i], mod[i]) for i in range(4))
+    kind, prop_np, take_np = np.asarray(kind), np.asarray(proposed), np.asarray(take)
+    for k in (1, 2, 3):
+        counts[0, k] = int(((kind == k) & prop_np[:, None]).sum())
+        counts[1, k] = int(((kind == k) & take_np[:, None]).sum())
+    return new, counts
+
+
 # ----------------------------------------------------------------------------
 # Main entry point
 # ----------------------------------------------------------------------------
@@ -326,6 +364,12 @@ def reconstruct(
     reseed_start=500,             # ...only once the step count reached this
     reseed_use_score=True,        # place new planes using the loss gradient
     reseed_kwargs=None,           # tau_dead, tau_dup, tau_kill, tau_par, margin, max_reseed
+    borrow_every=None,            # restarts exchange planes every K chunks (None = off);
+                                  # see borrow.py
+    borrow_start=1000,            # ...only once the step count reached this
+    borrow_rollout=50,            # steps used to accept/reject a restart's swaps
+    borrow_kwargs=None,           # max_borrow, min_gain, cos_match, min_votes, n_dir,
+                                  # landscape_rho, max_pool, top_m, min_corr, ... (borrow.py)
     maintain_until=0.7,           # tighten/reseed only while step < maintain_until*max_steps
                                   # (None = always); the rest of the run is pure optimisation
     resume=None, chunk=100, verbose=True,
@@ -353,7 +397,19 @@ def reconstruct(
       tighten_every  pull planes lying outside the support back to tangency
       reseed_every   re-place dead / duplicate / killer planes (and reset their
                      Adam statistics)
-    Both count chunks (e.g. chunk=100, tighten_every=1 -> every 100 steps). Right
+      borrow_every   restarts exchange planes (see borrow.py). Every K chunks the restarts
+                     are aligned in a common frame (shift and twin, read from the support
+                     and, when the support cannot tell, from the phase). Dead/shadowed
+                     slots of a restart are filled, and live planes that match a facet of
+                     a better restart are replaced, with that restart's planes; if no donor
+                     helps, a dead slot gets the best cut of the restart's own first-order
+                     loss landscape. A restart's swaps are kept only if a
+                     `borrow_rollout`-step rollout ends with a lower loss than the same
+                     rollout without them (the unmodified branch is real progress, so only
+                     the other branch is extra cost). Needs step >= borrow_start and
+                     step < maintain_until * max_steps. Accepted/proposed swaps per kind
+                     are printed at the end.
+    All three count chunks (e.g. chunk=100, tighten_every=1 -> every 100 steps). Right
     after either, the stored losses are those from before it, until the next chunk
     finishes. v is re-normalised after every chunk. Maintenance stops once
     step >= maintain_until * max_steps, so the final stretch of the run is plain
@@ -395,8 +451,13 @@ def reconstruct(
     data = {"coords": coords, "Iobs": Iobs, "support_data": support_data}
 
     is_single = model_static.get("support_type", "single") == "single"
-    if (tighten_every or reseed_every) and not is_single:
-        raise ValueError("Plane tightening/reseeding only supports support_type='single'.")
+    if (tighten_every or reseed_every or borrow_every) and not is_single:
+        raise ValueError(
+            "Plane tightening/reseeding/borrowing only supports support_type='single'.")
+    borrower = (make_borrower(hp["alpha"], hp["beta"], metric, dict(model_static),
+                              **(borrow_kwargs or {}))
+                if borrow_every else None)
+    borrow_stats = np.zeros((2, 4), int)      # proposed / accepted swaps per kind
     tightener = (_make_tightener(dict(tighten_kwargs or {}))
                  if tighten_every else None)
     reseeder = (_make_reseeder(hp["alpha"], hp["beta"], metric,
@@ -439,9 +500,19 @@ def reconstruct(
                     p, mask = reseeder(jax.random.fold_in(key, step_now), p,
                                        coords, Iobs, hp["eps"])
                     s = _reset_support_opt_state(s, mask)
+                if (maintain and borrower is not None and n_chunks % borrow_every == 0
+                        and step_now >= borrow_start):
+                    (p, s, st, v), counts = _borrow_round(
+                        borrower, (p, s, st, v), coords, Iobs, hp, data, cfg,
+                        borrow_rollout, max_steps)
+                    borrow_stats += counts
                 carry = (p, s, st, v)
         if verbose:
             print()
+            if borrower is not None:
+                print("borrow, swaps accepted/proposed: " + ", ".join(
+                    f"{name} {borrow_stats[1, k]}/{borrow_stats[0, k]}"
+                    for k, name in KIND_NAMES.items()))
     except KeyboardInterrupt:
         if pending is not None and _is_ready(pending):
             carry = pending     # it had just finished; never wait for one that has not
